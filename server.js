@@ -2,7 +2,8 @@ const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const sqlite3 = require('sqlite3').verbose();
+const { AsyncLocalStorage } = require('async_hooks');
+const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 
 function loadEnvironmentFile() {
@@ -26,39 +27,87 @@ loadEnvironmentFile();
 const app = express();
 const port = process.env.PORT || 5500;
 
-const volumePath = process.env.RAILWAY_VOLUME_MOUNT_PATH || process.env.SQLITE_DIR || '';
-const dbDirectory = process.env.SQLITE_DIR
-  ? process.env.SQLITE_DIR
-  : volumePath
-    ? volumePath
-    : path.join(__dirname, 'data');
-fs.mkdirSync(dbDirectory, { recursive: true });
-
-const dbPath = process.env.SQLITE_PATH || process.env.DATABASE_PATH || path.join(dbDirectory, 'pundakprodi.db');
-const db = new sqlite3.Database(dbPath);
+const databaseUrl = String(process.env.DATABASE_URL || '').trim();
+const pool = new Pool({
+  connectionString: databaseUrl || undefined,
+  ssl: process.env.PGSSL === 'true'
+    ? { rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED !== 'false' }
+    : undefined
+});
+const transactionStorage = new AsyncLocalStorage();
+pool.on('error', error => console.error('[PostgreSQL] Idle client error:', error));
 
 app.use(express.json({ limit: '50mb' }));
 app.disable('x-powered-by');
+app.use((req, res, next) => transactionStorage.run({ client: null }, next));
+
+function toPostgresSql(sql) {
+  let ignoreConflicts = false;
+  let statement = String(sql)
+    .replace(/\bINSERT\s+OR\s+IGNORE\s+INTO\b/i, () => {
+      ignoreConflicts = true;
+      return 'INSERT INTO';
+    })
+    .replace(/\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b/gi, 'SERIAL PRIMARY KEY');
+  let placeholder = 0;
+  statement = statement.replace(/\?/g, () => `$${++placeholder}`);
+  if (ignoreConflicts) statement += ' ON CONFLICT DO NOTHING';
+  return statement;
+}
+
+async function query(sql, params = []) {
+  const client = transactionStorage.getStore()?.client;
+  return (client || pool).query(toPostgresSql(sql), params);
+}
 
 function run(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, function onResult(error) {
-      if (error) reject(error);
-      else resolve({ id: this.lastID, changes: this.changes });
-    });
-  });
+  const command = String(sql).trim().toUpperCase();
+  if (command === 'BEGIN IMMEDIATE') {
+    return (async () => {
+      const transaction = transactionStorage.getStore();
+      if (!transaction) throw new Error('Konteks transaksi tidak tersedia.');
+      if (transaction.client) throw new Error('Transaksi database bertingkat tidak didukung.');
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        transaction.client = client;
+        return { id: undefined, changes: 0 };
+      } catch (error) {
+        client.release();
+        throw error;
+      }
+    })();
+  }
+  if (command === 'COMMIT' || command === 'ROLLBACK') {
+    return (async () => {
+      const transaction = transactionStorage.getStore();
+      if (!transaction?.client) throw new Error(`${command} dipanggil tanpa transaksi aktif.`);
+      let failed = false;
+      try {
+        const result = await transaction.client.query(command);
+        return { id: undefined, changes: result.rowCount || 0 };
+      } catch (error) {
+        failed = true;
+        throw error;
+      } finally {
+        const client = transaction.client;
+        transaction.client = null;
+        client.release(failed ? new Error(`Failed to ${command.toLowerCase()} transaction`) : undefined);
+      }
+    })();
+  }
+  return query(sql, params).then(result => ({
+    id: result.rows[0]?.id,
+    changes: result.rowCount || 0
+  }));
 }
 
 function get(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.get(sql, params, (error, row) => error ? reject(error) : resolve(row));
-  });
+  return query(sql, params).then(result => result.rows[0]);
 }
 
 function all(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.all(sql, params, (error, rows) => error ? reject(error) : resolve(rows || []));
-  });
+  return query(sql, params).then(result => result.rows);
 }
 
 function getAppBearerTokenHash(req) {
@@ -69,7 +118,7 @@ function getAppBearerTokenHash(req) {
 async function getAppAccountSession(req) {
   const tokenHash = getAppBearerTokenHash(req);
   if (!tokenHash) return null;
-  const session = await get(`SELECT s.account_id AS accountId, s.expires_at AS expiresAt,
+  const session = await get(`SELECT s.account_id AS "accountId", s.expires_at AS "expiresAt",
       a.name, a.username, a.role, a.status
     FROM app_sessions s JOIN accounts a ON a.id = s.account_id
     WHERE s.token_hash = ?`, [tokenHash]);
@@ -94,7 +143,7 @@ function publicAccount(row) {
   };
 }
 
-async function initializeDatabase() {
+async function initializeDatabaseSchema() {
   await run(`CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     role TEXT NOT NULL,
@@ -113,7 +162,7 @@ async function initializeDatabase() {
   await run(`CREATE TABLE IF NOT EXISTS app_sessions (
     token_hash TEXT PRIMARY KEY,
     account_id INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
+    expires_at BIGINT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
   )`);
@@ -148,7 +197,7 @@ async function initializeDatabase() {
     token_hash TEXT PRIMARY KEY,
     lecturer_id TEXT NOT NULL,
     academic_year_id TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
+    expires_at BIGINT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`);
 
@@ -182,7 +231,9 @@ async function initializeDatabase() {
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`);
 
-  const prodiIdentityColumns = await all('PRAGMA table_info(prodi_identity)');
+  const prodiIdentityColumns = await all(`SELECT column_name AS name
+    FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'prodi_identity'`);
   const prodiColumnNames = new Set(prodiIdentityColumns.map(column => column.name));
   for (const [columnName, definition] of Object.entries({
     nama_kaprodi: 'TEXT NOT NULL DEFAULT \'\'',
@@ -366,16 +417,16 @@ async function initializeDatabase() {
     WHERE (username = 'kaprodi' AND name IN ('H. Udin Zaenudin', 'Dr. Hendra Wijaya, M.Kom.'))
       OR (username = ? AND name = 'Rian Hidayat, S.Kom.')`, [adminUsername]);
 
-  if (!initialized && count.total === 0 && existingData.total === 0) {
+  if (!initialized && Number(count.total) === 0 && Number(existingData.total) === 0) {
     const kaprodiHash = await bcrypt.hash('123456', 12);
     const stafHash = await bcrypt.hash(adminPassword, 12);
     await run(`INSERT INTO accounts (role, role_label, name, username, password_hash, position, initials, photo_url, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       ['kaprodi', 'Kaprodi', 'Kaprodi', 'kaprodi', kaprodiHash, 'Ketua Program Studi', 'KP', '', 'Sesi aktif']);
     await run(`INSERT INTO accounts (role, role_label, name, username, password_hash, position, initials, photo_url, status)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ['staf', 'Staf Prodi', 'Operator Prodi', adminUsername, stafHash, 'Staf Administrasi / Operator Prodi', 'OP', '', 'Aktif']);
-  } else if (count.total > 0) {
+  } else if (Number(count.total) > 0) {
     await run("UPDATE accounts SET status = 'Aktif', updated_at = CURRENT_TIMESTAMP WHERE role = 'kaprodi' AND status = 'Tidak aktif'");
     const operator = await get("SELECT * FROM accounts WHERE role = 'staf' ORDER BY id ASC LIMIT 1");
     if (operator) {
@@ -386,6 +437,28 @@ async function initializeDatabase() {
   }
 
   await run("INSERT OR IGNORE INTO app_state (key, value) VALUES ('bootstrap-initialized', 'true')");
+}
+
+async function initializeDatabase(client = null) {
+  if (!databaseUrl) throw new Error('DATABASE_URL wajib diatur untuk menjalankan aplikasi.');
+  const databaseClient = client || await pool.connect();
+  const ownsClient = !client;
+  try {
+    if (ownsClient) await databaseClient.query('BEGIN');
+    await transactionStorage.run({ client: databaseClient }, initializeDatabaseSchema);
+    if (ownsClient) await databaseClient.query('COMMIT');
+  } catch (error) {
+    if (ownsClient) {
+      try {
+        await databaseClient.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('[PostgreSQL] Initialization rollback failed:', rollbackError.message);
+      }
+    }
+    throw error;
+  } finally {
+    if (ownsClient) databaseClient.release();
+  }
 }
 
 const QRCode = require('qrcode');
@@ -404,7 +477,7 @@ app.get('/api/portal-qr', async (req, res) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, database: 'sqlite', path: dbPath });
+  res.json({ ok: true, database: 'postgresql' });
 });
 
 const titleAnalysisRequestsByIp = new Map();
@@ -624,7 +697,7 @@ app.post('/api/skripsi-judul/analyze', async (req, res) => {
         return res.status(502).json({ message: `VPS AI menolak permintaan (HTTP 400): ${upstreamMessage.slice(0, 300) || 'Periksa nama model dan format endpoint.'}` });
       }
       if (!useVpsAi && response.status === 400 && /api.?key|key.*invalid|key.*not valid/i.test(upstreamMessage)) {
-        return res.status(502).json({ message: 'API Key Gemini tidak valid atau tidak memiliki akses. Buat/periksa key di Google AI Studio, lalu perbarui GEMINI_API_KEY di Railway.' });
+        return res.status(502).json({ message: 'API Key Gemini tidak valid atau tidak memiliki akses. Buat/periksa key di Google AI Studio, lalu perbarui GEMINI_API_KEY pada environment server.' });
       }
       if (response.status === 400) {
         return res.status(502).json({ message: `Gemini menolak permintaan (HTTP 400): ${upstreamMessage.slice(0, 300) || 'Periksa format data dan konfigurasi model.'}` });
@@ -685,7 +758,7 @@ app.post('/api/skripsi-judul/analyze', async (req, res) => {
         return res.status(502).json({ message: `${providerName} kehabisan batas token output meskipun permintaan sudah diperkecil. Kurangi jumlah judul lalu coba lagi.` });
       }
       if (parsed.error === 'empty') {
-        return res.status(502).json({ message: `${providerName} tidak mengembalikan teks. Periksa respons provider di log Railway.` });
+        return res.status(502).json({ message: `${providerName} tidak mengembalikan teks. Periksa log server untuk respons provider.` });
       }
       if (parsed.error) return res.status(502).json({ message: `Format hasil dari ${providerName} tidak valid. Silakan coba ulang.` });
       mergedFindings.push(...(Array.isArray(parsed.analysis.findings) ? parsed.analysis.findings : []));
@@ -743,7 +816,7 @@ app.post('/api/skripsi-judul/analyze', async (req, res) => {
       const saved = await run(`INSERT INTO skripsi_judul_analysis_history (
         created_by_account_id, created_by_name, created_by_username, provider, model,
         student_count, title_count, safe_count, similar_count, duplicate_count, students_json, analysis_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, [
         accountSession.accountId,
         accountSession.name,
         accountSession.username,
@@ -782,10 +855,10 @@ app.get('/api/skripsi-judul/history', async (req, res) => {
   try {
     const accountSession = await getAppAccountSession(req);
     if (!accountSession) return res.status(401).json({ message: 'Sesi login tidak valid. Masuk kembali untuk membuka riwayat analisis.' });
-    const records = await all(`SELECT id, created_by_name AS createdByName, created_by_username AS createdByUsername,
-        provider, model, student_count AS studentCount, title_count AS titleCount,
-        safe_count AS safeCount, similar_count AS similarCount, duplicate_count AS duplicateCount,
-        created_at AS createdAt
+    const records = await all(`SELECT id, created_by_name AS "createdByName", created_by_username AS "createdByUsername",
+        provider, model, student_count AS "studentCount", title_count AS "titleCount",
+        safe_count AS "safeCount", similar_count AS "similarCount", duplicate_count AS "duplicateCount",
+        created_at AS "createdAt"
       FROM skripsi_judul_analysis_history ORDER BY id DESC LIMIT 100`);
     res.json(records);
   } catch (error) {
@@ -800,10 +873,10 @@ app.get('/api/skripsi-judul/history/:id', async (req, res) => {
     if (!accountSession) return res.status(401).json({ message: 'Sesi login tidak valid. Masuk kembali untuk membuka riwayat analisis.' });
     const id = Number(req.params.id);
     if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ message: 'ID riwayat tidak valid.' });
-    const record = await get(`SELECT id, created_by_name AS createdByName, created_by_username AS createdByUsername,
-        provider, model, student_count AS studentCount, title_count AS titleCount,
-        safe_count AS safeCount, similar_count AS similarCount, duplicate_count AS duplicateCount,
-        students_json AS studentsJson, analysis_json AS analysisJson, created_at AS createdAt
+    const record = await get(`SELECT id, created_by_name AS "createdByName", created_by_username AS "createdByUsername",
+        provider, model, student_count AS "studentCount", title_count AS "titleCount",
+        safe_count AS "safeCount", similar_count AS "similarCount", duplicate_count AS "duplicateCount",
+        students_json AS "studentsJson", analysis_json AS "analysisJson", created_at AS "createdAt"
       FROM skripsi_judul_analysis_history WHERE id = ?`, [id]);
     if (!record) return res.status(404).json({ message: 'Riwayat analisis tidak ditemukan atau sudah dihapus.' });
     const students = JSON.parse(record.studentsJson);
@@ -902,7 +975,7 @@ app.post('/api/accounts', async (req, res) => {
     const initials = cleanName.split(/\s+/).filter(Boolean).slice(0, 2).map(word => word[0]).join('').toUpperCase();
     const passwordHash = await bcrypt.hash(cleanPassword, 12);
     const result = await run(`INSERT INTO accounts (role, role_label, name, username, password_hash, position, initials, photo_url, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, '', 'Tidak aktif')`, [role, roleLabel, cleanName, cleanUsername, passwordHash, cleanPosition, initials]);
+      VALUES (?, ?, ?, ?, ?, ?, ?, '', 'Tidak aktif') RETURNING id`, [role, roleLabel, cleanName, cleanUsername, passwordHash, cleanPosition, initials]);
     const account = await get('SELECT * FROM accounts WHERE id = ?', [result.id]);
     res.status(201).json(publicAccount(account));
   } catch (error) {
@@ -998,7 +1071,7 @@ function isValidAcademicDate(value) {
 
 app.get('/api/academic-years', async (req, res) => {
   try {
-    const years = await all(`SELECT id, start_date AS startDate, end_date AS endDate, status
+    const years = await all(`SELECT id, start_date AS "startDate", end_date AS "endDate", status
       FROM academic_years ORDER BY CAST(substr(id, 1, 4) AS INTEGER) DESC, id DESC`);
     res.json(years);
   } catch (error) {
@@ -1049,7 +1122,7 @@ app.delete('/api/academic-years/:id', async (req, res) => {
   const id = String(req.params.id || '').trim();
   try {
     const total = await get('SELECT COUNT(*) AS count FROM academic_years');
-    if (total.count <= 1) return res.status(409).json({ message: 'Tahun akademik terakhir tidak dapat dihapus.' });
+    if (Number(total.count) <= 1) return res.status(409).json({ message: 'Tahun akademik terakhir tidak dapat dihapus.' });
     const existing = await get('SELECT id, status FROM academic_years WHERE id = ?', [id]);
     if (!existing) return res.status(404).json({ message: 'Tahun akademik tidak ditemukan.' });
     await run('DELETE FROM students_by_year WHERE academic_year_id = ?', [id]);
@@ -1110,7 +1183,7 @@ app.post('/api/students', async (req, res) => {
     res.status(201).json({ nim, nama, status, ...req.body });
   } catch (error) {
     try { await run('ROLLBACK'); } catch {}
-    if (error.code === 'SQLITE_CONSTRAINT') return res.status(409).json({ message: 'NIM tersebut sudah terdaftar.' });
+    if (error.code === '23505') return res.status(409).json({ message: 'NIM tersebut sudah terdaftar.' });
     res.status(500).json({ message: 'Gagal menambah mahasiswa.', error: error.message });
   }
 });
@@ -1405,8 +1478,8 @@ function getDpaTokenHash(req) {
 async function getDpaSession(req) {
   const tokenHash = getDpaTokenHash(req);
   if (!tokenHash) return null;
-  const session = await get(`SELECT s.lecturer_id AS lecturerId, s.academic_year_id AS academicYearId,
-      s.expires_at AS expiresAt, l.name, l.nidn, l.status_code AS statusCode
+  const session = await get(`SELECT s.lecturer_id AS "lecturerId", s.academic_year_id AS "academicYearId",
+      s.expires_at AS "expiresAt", l.name, l.nidn, l.status_code AS "statusCode"
     FROM dpa_sessions s JOIN lecturers l ON CAST(l.id AS TEXT) = s.lecturer_id
     WHERE s.token_hash = ?`, [tokenHash]);
   if (!session || Number(session.expiresAt) <= Date.now() || normalizeLecturerStatus(session.statusCode) !== 'Aktif') {
@@ -1451,7 +1524,7 @@ app.get('/api/public/dpa/lecturers', async (req, res) => {
   try {
     const lecturers = await all(`SELECT name, nidn FROM lecturers
       WHERE LOWER(TRIM(status_code)) IN ('aktif', 'aa') AND TRIM(COALESCE(nidn, '')) != ''
-      ORDER BY name COLLATE NOCASE`);
+      ORDER BY LOWER(name), name`);
     res.json(lecturers.map(item => ({ name: item.name, nidn: String(item.nidn || '').trim() })));
   } catch (error) {
     res.status(500).json({ message: 'Gagal memuat daftar dosen.', error: error.message });
@@ -1710,9 +1783,9 @@ app.post('/api/lecturers', async (req, res) => {
     const restoredId = Number.isSafeInteger(Number(req.body.id)) && Number(req.body.id) > 0 ? Number(req.body.id) : null;
     const result = restoredId
       ? await run(`INSERT INTO lecturers (id, nip, name, gender, nidn, nuptk, phone, email, status_code, status_description)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [restoredId, lecturer.nip, lecturer.name, lecturer.gender, lecturer.nidn, lecturer.nuptk, lecturer.phone, lecturer.email, lecturer.statusCode, lecturer.statusDescription])
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, [restoredId, lecturer.nip, lecturer.name, lecturer.gender, lecturer.nidn, lecturer.nuptk, lecturer.phone, lecturer.email, lecturer.statusCode, lecturer.statusDescription])
       : await run(`INSERT INTO lecturers (nip, name, gender, nidn, nuptk, phone, email, status_code, status_description)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [lecturer.nip, lecturer.name, lecturer.gender, lecturer.nidn, lecturer.nuptk, lecturer.phone, lecturer.email, lecturer.statusCode, lecturer.statusDescription]);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, [lecturer.nip, lecturer.name, lecturer.gender, lecturer.nidn, lecturer.nuptk, lecturer.phone, lecturer.email, lecturer.statusCode, lecturer.statusDescription]);
     const row = await get('SELECT * FROM lecturers WHERE id = ?', [restoredId || result.id]);
     res.status(201).json({ id: row.id, ...lecturer });
   } catch (error) {
@@ -1925,12 +1998,18 @@ app.put('/api/app-state/:key', async (req, res) => {
         }
       }
     }
-    const jsonAssignments = updates.flatMap(([updateKey]) => [`'$."${updateKey}"'`, 'json(?)']);
-    const updateValues = updates.map(([, updateValue]) => JSON.stringify(updateValue));
-    const params = [key, ...updateValues, ...updateValues];
-    const jsonExpression = `json_set(CASE WHEN json_valid(app_state.value) THEN app_state.value ELSE '{}' END, ${jsonAssignments.join(', ')})`;
-    await run(`INSERT INTO app_state (key, value, updated_at) VALUES (?, json_set('{}', ${jsonAssignments.join(', ')}), CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value = ${jsonExpression}, updated_at = CURRENT_TIMESTAMP`, params);
+    await get('SELECT pg_advisory_xact_lock(hashtext(?))', [key]);
+    const storedState = await get('SELECT value FROM app_state WHERE key = ? FOR UPDATE', [key]);
+    let updatedState = {};
+    try {
+      const parsed = JSON.parse(storedState?.value || '{}');
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) updatedState = parsed;
+    } catch {}
+    updates.forEach(([updateKey, updateValue]) => {
+      updatedState[updateKey] = updateValue;
+    });
+    await run(`INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`, [key, JSON.stringify(updatedState)]);
     await run('COMMIT');
     transactionStarted = false;
     res.json({ ok: true, changedKeys: updates.map(([updateKey]) => updateKey) });
@@ -1977,14 +2056,19 @@ app.use((req, res) => {
   else res.status(404).json({ message: 'Not found' });
 });
 
-initializeDatabase()
-  .then(() => {
-    app.listen(port, '0.0.0.0', () => {
-      console.log(`PundakProdi listening on port ${port}`);
-      console.log(`SQLite database: ${dbPath}`);
-    });
-  })
-  .catch(error => {
+async function startServer() {
+  await initializeDatabase();
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`PundakProdi listening on port ${port}`);
+    console.log('PostgreSQL connection ready');
+  });
+}
+
+if (require.main === module) {
+  startServer().catch(error => {
     console.error('Database initialization failed:', error);
     process.exit(1);
   });
+}
+
+module.exports = { initializeDatabase, pool, toPostgresSql };
